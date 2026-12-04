@@ -1,0 +1,38 @@
+# Builds the Chalkline Cam OBS plugin (Windows x64) and keeps the .dll as a download on the run.
+name: OBS plugin (Windows)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: OBS headers (33.0.0)
+        shell: pwsh
+        run: |
+          git clone -q --depth 1 --branch 33.0.0 --filter=blob:none --sparse https://github.com/obsproject/obs-studio.git obs-src
+          git -C obs-src sparse-checkout set libobs deps/w32-pthreads
+      - name: FFmpeg 8.1 (the version OBS 33 ships)
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest -Headers @{ Authorization = "Bearer ${{ github.token }}" }
+          $a = $rel.assets | Where-Object { $_.name -like '*-win64-gpl-shared-8.1.zip' } | Select-Object -First 1
+          Write-Host "FFmpeg: $($a.name)"
+          Invoke-WebRequest $a.browser_download_url -OutFile ff.zip
+          Expand-Archive ff.zip ffzip
+          Move-Item (Get-ChildItem ffzip)[0].FullName ffdev
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1 -ObsSrc obs-src -FfmpegDev ffdev
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pkg | Out-Null
+          Copy-Item build/chalkline-cam.dll, install.cmd pkg/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chalkline-cam-obs-plugin
+          path: pkg/
