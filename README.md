@@ -2,7 +2,8 @@
 
 Shows the Chalkline Cam phone camera in OBS over Wi-Fi with almost no delay and no typing.
 
-- Finds the phone on the same Wi-Fi by itself (the phone answers on port 9001).
+- Finds the phone by itself: over the USB cable first (USB debugging on, through adb, like DroidCam), else on the
+  same Wi-Fi (the phone answers on port 9001).
 - Receives the phone's frames over a direct TCP connection (port 9002) and shows each one as soon as it is decoded,
   like a webcam. Older phone apps are received over SRT (port 9000).
 

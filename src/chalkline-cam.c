@@ -1,8 +1,9 @@
 /*
  * Chalkline Cam for OBS: shows the Chalkline Cam phone camera in OBS with no typing and almost no delay.
  *
- * - Finds the phone by itself: knocks on port 9001 of every address on the computer's networks; the phone answers
- *   with one line of JSON (its SRT port and delay buffer).
+ * - Finds the phone by itself. Over USB first (when the phone is plugged in with USB debugging on, like DroidCam:
+ *   "adb forward" maps the phone's ports to this computer), then on the Wi-Fi: knocks on port 9001 of every address
+ *   on the computer's networks; the phone answers with one line of JSON (its ports).
  * - Receives the phone's frames over a plain TCP connection (the phone's "direct" port), the way DroidCam does: each
  *   encoded frame arrives with a small header and is decoded at once. No SRT delay window, no MPEG-TS container
  *   holding a frame back. Phones without the direct port are received over SRT (MPEG-TS) instead.
@@ -17,9 +18,12 @@
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
 #include <windows.h>
+#include <winerror.h>
 
 #include <obs-module.h>
 #include <util/platform.h>
+/* From util/threading.h, declared here so the pthreads headers aren't needed. */
+EXPORT void os_set_thread_name(const char *name);
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -40,12 +44,15 @@ MODULE_EXPORT const char *obs_module_description(void)
 #define LOGW(fmt, ...) blog(LOG_WARNING, "[chalkline-cam] " fmt, ##__VA_ARGS__)
 
 #define BEACON_PORT 9001
+#define USB_BEACON_PORT 9101 /* this computer's ends of the "adb forward" for USB */
+#define USB_DIRECT_PORT 9102
 
 struct phone {
 	char ip[64];
 	char name[128];
 	int port;
 	int direct_port; /* 0: this phone only speaks SRT */
+	bool usb;        /* reached through adb: ip is 127.0.0.1 */
 	int latency_ms;
 };
 
@@ -58,6 +65,7 @@ struct cam {
 	CRITICAL_SECTION lock; /* guards the settings below */
 	char manual[128];      /* optional fixed phone address */
 	bool audio;
+	bool usb;              /* look for the phone on USB first */
 	int latency_ms;        /* 0 = use the phone's own */
 
 	char last_ip[64]; /* the phone found last time, tried first */
@@ -66,7 +74,7 @@ struct cam {
 /* ------------------------------------------------------------------------------------------------------------ */
 /* Finding the phone                                                                                            */
 
-static bool ask_phone(const char *ip, int timeout_ms, struct phone *out)
+static bool ask_phone_at(const char *ip, int port, int timeout_ms, struct phone *out)
 {
 	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s == INVALID_SOCKET)
@@ -74,7 +82,7 @@ static bool ask_phone(const char *ip, int timeout_ms, struct phone *out)
 
 	struct sockaddr_in a = {0};
 	a.sin_family = AF_INET;
-	a.sin_port = htons(BEACON_PORT);
+	a.sin_port = htons((u_short)port);
 	if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) {
 		closesocket(s);
 		return false;
@@ -128,6 +136,143 @@ static bool ask_phone(const char *ip, int timeout_ms, struct phone *out)
 	}
 	obs_data_release(d);
 	return ok;
+}
+
+static bool ask_phone(const char *ip, int timeout_ms, struct phone *out)
+{
+	return ask_phone_at(ip, BEACON_PORT, timeout_ms, out);
+}
+
+/* ---- USB, through adb (the phone needs USB debugging on) ----------------------------------------------------- */
+
+static char adb_path[MAX_PATH];
+
+static bool file_exists(const char *path)
+{
+	DWORD a = GetFileAttributesA(path);
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* adb from the Android SDK, the copy DroidCam ships inside OBS, or one on the PATH. */
+static bool find_adb(void)
+{
+	if (adb_path[0])
+		return true;
+	char base[MAX_PATH], p[MAX_PATH];
+	if (GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof(base))) {
+		snprintf(p, sizeof(p), "%s\\Android\\Sdk\\platform-tools\\adb.exe", base);
+		if (file_exists(p))
+			goto FOUND;
+	}
+	const char *pf[] = {"ProgramFiles", "ProgramW6432"};
+	for (int i = 0; i < 2; i++) {
+		if (GetEnvironmentVariableA(pf[i], base, sizeof(base))) {
+			snprintf(p, sizeof(p), "%s\\obs-studio\\data\\obs-plugins\\droidcam-obs\\adb\\adb.exe", base);
+			if (file_exists(p))
+				goto FOUND;
+		}
+	}
+	if (SearchPathA(NULL, "adb.exe", NULL, sizeof(p), p, NULL))
+		goto FOUND;
+	return false;
+FOUND:
+	snprintf(adb_path, sizeof(adb_path), "%s", p);
+	LOGI("using adb: %s", adb_path);
+	return true;
+}
+
+/* Runs adb with the given arguments, no window, and returns its output (up to out_size). */
+static bool run_adb(const char *args, char *out, int out_size, DWORD timeout_ms)
+{
+	if (!find_adb())
+		return false;
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+	HANDLE rd = NULL, wr = NULL;
+	if (!CreatePipe(&rd, &wr, &sa, 0))
+		return false;
+	SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+	char cmd[MAX_PATH + 256];
+	snprintf(cmd, sizeof(cmd), "\"%s\" %s", adb_path, args);
+	STARTUPINFOA si = {sizeof(si)};
+	si.dwFlags = STARTF_USESTDHANDLES;
+	si.hStdOutput = wr;
+	si.hStdError = wr;
+	si.hStdInput = NULL;
+	PROCESS_INFORMATION pi = {0};
+	BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+	CloseHandle(wr);
+	if (!ok) {
+		CloseHandle(rd);
+		return false;
+	}
+	int got = 0;
+	DWORD n;
+	uint64_t until = os_gettime_ns() + (uint64_t)timeout_ms * 1000000ULL;
+	for (;;) {
+		DWORD avail = 0;
+		if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL))
+			break; /* adb finished and closed its end */
+		if (avail && got < out_size - 1) {
+			if (!ReadFile(rd, out + got, (avail < (DWORD)(out_size - 1 - got) ? avail : (DWORD)(out_size - 1 - got)), &n, NULL))
+				break;
+			got += (int)n;
+			continue;
+		}
+		if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0 && !avail) {
+			/* collect anything left */
+			while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail && got < out_size - 1 &&
+			       ReadFile(rd, out + got, (avail < (DWORD)(out_size - 1 - got) ? avail : (DWORD)(out_size - 1 - got)), &n, NULL))
+				got += (int)n;
+			break;
+		}
+		if (os_gettime_ns() > until) {
+			TerminateProcess(pi.hProcess, 1);
+			break;
+		}
+	}
+	out[got] = 0;
+	DWORD code = 1;
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess);
+	CloseHandle(pi.hThread);
+	CloseHandle(rd);
+	return code == 0;
+}
+
+/* If a phone is plugged in with USB debugging on, maps its ports here and asks it. */
+static bool find_phone_usb(struct phone *out)
+{
+	char buf[2048];
+	/* "adb devices" also starts the adb server the first time (a few seconds). */
+	if (!run_adb("devices", buf, sizeof(buf), 8000))
+		return false;
+	char serial[64] = {0};
+	for (char *line = strtok(buf, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+		char *tab = strchr(line, '\t');
+		if (tab && strcmp(tab + 1, "device") == 0) {
+			*tab = 0;
+			snprintf(serial, sizeof(serial), "%s", line);
+			break;
+		}
+	}
+	if (!serial[0])
+		return false;
+
+	char args[160];
+	snprintf(args, sizeof(args), "-s %s forward tcp:%d tcp:%d", serial, USB_BEACON_PORT, BEACON_PORT);
+	if (!run_adb(args, buf, sizeof(buf), 4000))
+		return false;
+	if (!ask_phone_at("127.0.0.1", USB_BEACON_PORT, 800, out))
+		return false; /* plugged in, but Chalkline Cam isn't open */
+	if (out->direct_port <= 0)
+		return false; /* an older phone app: SRT is UDP and can't go through adb */
+	snprintf(args, sizeof(args), "-s %s forward tcp:%d tcp:%d", serial, USB_DIRECT_PORT, out->direct_port);
+	if (!run_adb(args, buf, sizeof(buf), 4000))
+		return false;
+	out->direct_port = USB_DIRECT_PORT;
+	out->usb = true;
+	return true;
 }
 
 /* Knocks on port 9001 of every address in the /24 networks this computer is on, all at once. */
@@ -231,13 +376,17 @@ static bool scan_networks(struct cam *c, struct phone *out)
 static bool find_phone(struct cam *c, struct phone *out)
 {
 	char manual[128], last[64];
+	bool usb_ok;
 	EnterCriticalSection(&c->lock);
+	usb_ok = c->usb;
 	snprintf(manual, sizeof(manual), "%s", c->manual);
 	snprintf(last, sizeof(last), "%s", c->last_ip);
 	LeaveCriticalSection(&c->lock);
 
 	if (manual[0])
 		return ask_phone(manual, 800, out);
+	if (usb_ok && find_phone_usb(out)) /* a cable beats the Wi-Fi */
+		return true;
 	if (last[0] && ask_phone(last, 500, out))
 		return true;
 	return scan_networks(c, out);
@@ -490,8 +639,9 @@ static bool receive_direct(struct cam *c, const struct phone *p)
 	SOCKET s = connect_tcp(p->ip, p->direct_port, 1500);
 	if (s == INVALID_SOCKET)
 		return false;
-	LOGI("connected to %s (%s), direct", p->name, p->ip);
-	snprintf(c->last_ip, sizeof(c->last_ip), "%s", p->ip);
+	LOGI("connected to %s (%s), direct%s", p->name, p->ip, p->usb ? " over USB" : "");
+	if (!p->usb)
+		snprintf(c->last_ip, sizeof(c->last_ip), "%s", p->ip);
 
 	AVCodecContext *vd = NULL, *ad = NULL;
 	AVPacket *pkt = av_packet_alloc();
@@ -641,7 +791,8 @@ static void receive(struct cam *c, const struct phone *p)
 		return;
 	}
 
-	snprintf(c->last_ip, sizeof(c->last_ip), "%s", p->ip);
+	if (!p->usb)
+		snprintf(c->last_ip, sizeof(c->last_ip), "%s", p->ip);
 	LOGI("live: %s %dx%d", avcodec_get_name(vd->codec_id), vd->width, vd->height);
 
 	AVPacket *pkt = av_packet_alloc();
@@ -709,6 +860,7 @@ static void cam_update(void *data, obs_data_t *settings)
 	EnterCriticalSection(&c->lock);
 	snprintf(c->manual, sizeof(c->manual), "%s", obs_data_get_string(settings, "address"));
 	c->audio = obs_data_get_bool(settings, "audio");
+	c->usb = obs_data_get_bool(settings, "usb");
 	c->latency_ms = (int)obs_data_get_int(settings, "latency");
 	LeaveCriticalSection(&c->lock);
 	InterlockedExchange(&c->restart, 1);
@@ -742,6 +894,7 @@ static void cam_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_string(settings, "address", "");
 	obs_data_set_default_bool(settings, "audio", true);
+	obs_data_set_default_bool(settings, "usb", true);
 	obs_data_set_default_int(settings, "latency", 0);
 }
 
@@ -754,6 +907,9 @@ static obs_properties_t *cam_properties(void *unused)
 				OBS_TEXT_INFO);
 	obs_properties_add_text(props, "address", "Phone address (empty = find it automatically)", OBS_TEXT_DEFAULT);
 	obs_properties_add_bool(props, "audio", "Use the phone's microphone");
+	obs_property_t *usb = obs_properties_add_bool(props, "usb", "Use the USB cable when the phone is plugged in");
+	obs_property_set_long_description(
+		usb, "Needs USB debugging on the phone. A cable has no Wi-Fi delay and keeps the phone charged.");
 	obs_property_t *lat = obs_properties_add_int(props, "latency", "Delay buffer (ms, 0 = the phone's setting)", 0,
 						    1000, 10);
 	obs_property_set_long_description(
