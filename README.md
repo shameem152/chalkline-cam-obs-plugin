@@ -8,13 +8,14 @@ Shows the Chalkline Cam phone camera in OBS over Wi-Fi with almost no delay and 
 
 ## Install (Windows, OBS 33)
 
-1. Download the `chalkline-cam-obs-plugin` file from the latest run under **Actions**, and unzip it.
+1. Download `chalkline-cam-obs-plugin.zip` from the latest build and unzip it.
 2. Close OBS, then run `install.cmd`.
 3. Open OBS: **Sources › + › Chalkline Cam (phone)**.
 
 ## Build
 
-GitHub Actions builds it on every push (`.github/workflows/build.yml`). By hand: from a Visual Studio developer
+Codemagic builds it (`codemagic.yaml`, MinGW-w64 on a cloud Mac: `sh build-mingw.sh`). GitHub Actions can too
+(`.github/workflows/build.yml`). By hand on Windows: from a Visual Studio developer
 shell, `./build.ps1 -ObsSrc <obs-studio 33.0.0> -FfmpegDev <FFmpeg 8.1 shared dev build>`.
 
 ## License

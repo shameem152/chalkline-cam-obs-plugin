@@ -1,0 +1,19 @@
+# Codemagic: builds the OBS plugin for Windows on a cloud Mac with MinGW-w64. Start each build by hand.
+workflows:
+  obs-plugin:
+    name: OBS plugin (Windows)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    scripts:
+      - name: MinGW-w64
+        script: brew install mingw-w64
+      - name: Build
+        script: sh build-mingw.sh
+      - name: Package
+        script: |
+          mkdir -p pkg
+          cp build/chalkline-cam.dll install.cmd pkg/
+          x86_64-w64-mingw32-objdump -p build/chalkline-cam.dll | grep "DLL Name" || true
+          cd pkg && zip -q ../chalkline-cam-obs-plugin.zip *
+    artifacts:
+      - chalkline-cam-obs-plugin.zip
