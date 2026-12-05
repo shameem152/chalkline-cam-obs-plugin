@@ -834,8 +834,20 @@ static DWORD WINAPI cam_thread(LPVOID param)
 		InterlockedExchange(&c->restart, 0);
 		struct phone p = {0};
 		if (find_phone(c, &p)) {
-			if (!(p.direct_port > 0 && receive_direct(c, &p)))
+			/* The fast connection, if the phone has one. A knock can be turned away for a moment (the phone is
+			 * between two connections), so knock a few times before falling back to SRT, which can break up the
+			 * picture on a busy Wi-Fi. */
+			bool direct = false;
+			for (int tries = 0; p.direct_port > 0 && tries < 4 && !c->stop && !c->restart; tries++) {
+				if ((direct = receive_direct(c, &p)))
+					break;
+				Sleep(700);
+			}
+			if (!direct && !c->stop && !c->restart) {
+				if (p.direct_port > 0)
+					LOGW("%s did not answer on the fast connection; using SRT (slower)", p.ip);
 				receive(c, &p);
+			}
 			if (!c->stop && !c->restart)
 				obs_source_output_video2(c->source, NULL); /* no frozen picture while the phone is away */
 		}
