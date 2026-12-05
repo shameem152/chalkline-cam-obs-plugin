@@ -650,8 +650,16 @@ static bool receive_direct(struct cam *c, const struct phone *p)
 	uint8_t *buf = NULL;
 	int cap = 0;
 	bool logged = false;
+	/* The sound can keep coming while the picture has stopped (the phone skipped frames and is waiting for a full
+	 * picture). A new connection always starts with one, so after a few seconds without a picture, reconnect: the
+	 * same as clicking the source by hand. */
+	uint64_t last_pic = os_gettime_ns();
 
 	for (;;) {
+		if (os_gettime_ns() - last_pic > 4000000000ULL) {
+			LOGW("no picture from %s for 4 s; connecting again", p->ip);
+			break;
+		}
 		uint8_t h[14];
 		if (!recv_all(c, s, h, sizeof(h)))
 			break;
@@ -709,6 +717,7 @@ static bool receive_direct(struct cam *c, const struct phone *p)
 							logged = true;
 						}
 						show_video(c, fr);
+						last_pic = os_gettime_ns();
 					} else {
 						play_audio(c, fr, (AVRational){1, 1000000}, &clk);
 					}
