@@ -69,6 +69,7 @@ struct cam {
 	int latency_ms;        /* 0 = use the phone's own */
 
 	char last_ip[64]; /* the phone found last time, tried first */
+	bool was_live;    /* the last connection showed a picture: if it drops, look again at once */
 };
 
 /* ------------------------------------------------------------------------------------------------------------ */
@@ -555,7 +556,7 @@ static bool recv_all(struct cam *c, SOCKET s, uint8_t *buf, int n)
 			quiet_ms = 0;
 		} else if (r == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT) {
 			quiet_ms += 250;
-			if (quiet_ms >= 4000)
+			if (quiet_ms >= 3000) /* nothing at all for 3 s: the connection is dead */
 				return false;
 		} else {
 			return false;
@@ -715,6 +716,7 @@ static bool receive_direct(struct cam *c, const struct phone *p)
 							LOGI("live: %s %dx%d, direct", avcodec_get_name(vd->codec_id), fr->width,
 							     fr->height);
 							logged = true;
+							c->was_live = true;
 						}
 						show_video(c, fr);
 						last_pic = os_gettime_ns();
@@ -841,6 +843,7 @@ static DWORD WINAPI cam_thread(LPVOID param)
 	os_set_thread_name("chalkline-cam");
 	while (!c->stop) {
 		InterlockedExchange(&c->restart, 0);
+		c->was_live = false;
 		struct phone p = {0};
 		if (find_phone(c, &p)) {
 			/* The fast connection, if the phone has one. A knock can be turned away for a moment (the phone is
@@ -860,7 +863,9 @@ static DWORD WINAPI cam_thread(LPVOID param)
 			if (!c->stop && !c->restart)
 				obs_source_output_video2(c->source, NULL); /* no frozen picture while the phone is away */
 		}
-		for (int i = 0; i < 10 && !c->stop && !c->restart; i++)
+		/* A live camera that dropped (a Wi-Fi blackout) is looked for again at once, so it is back in about a second;
+		 * otherwise wait a second between looks (the phone isn't started yet, or is away). */
+		for (int i = 0; i < (c->was_live ? 1 : 10) && !c->stop && !c->restart; i++)
 			Sleep(100);
 	}
 	return 0;
