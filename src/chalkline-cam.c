@@ -43,8 +43,7 @@ MODULE_EXPORT const char *obs_module_description(void)
 #define LOGI(fmt, ...) blog(LOG_INFO, "[chalkline-cam] " fmt, ##__VA_ARGS__)
 #define LOGW(fmt, ...) blog(LOG_WARNING, "[chalkline-cam] " fmt, ##__VA_ARGS__)
 
-#define BEACON_PORT 9001        /* Chalkline Cam (the phone camera) answers here */
-#define SLIDES_BEACON_PORT 9011 /* Chalkline on the iPad (the slides) answers here: the two never get mixed up */
+#define BEACON_PORT 9001
 #define USB_BEACON_PORT 9101 /* this computer's ends of the "adb forward" for USB */
 #define USB_DIRECT_PORT 9102
 
@@ -70,18 +69,12 @@ struct cam {
 	int latency_ms;        /* 0 = use the phone's own */
 
 	char last_ip[64]; /* the phone found last time, tried first */
-	bool slides;      /* the Chalkline Slides source: looks for the iPad, not a phone camera */
 };
-
-static int beacon_port(const struct cam *c)
-{
-	return c->slides ? SLIDES_BEACON_PORT : BEACON_PORT;
-}
 
 /* ------------------------------------------------------------------------------------------------------------ */
 /* Finding the phone                                                                                            */
 
-static bool ask_phone_at(const char *ip, int port, int timeout_ms, bool slides, struct phone *out)
+static bool ask_phone_at(const char *ip, int port, int timeout_ms, struct phone *out)
 {
 	SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s == INVALID_SOCKET)
@@ -129,7 +122,7 @@ static bool ask_phone_at(const char *ip, int port, int timeout_ms, bool slides, 
 	obs_data_t *d = obs_data_create_from_json(buf);
 	if (!d)
 		return false;
-	bool ok = strcmp(obs_data_get_string(d, "app"), slides ? "chalkline" : "chalklinecam") == 0;
+	bool ok = strcmp(obs_data_get_string(d, "app"), "chalklinecam") == 0;
 	if (ok) {
 		snprintf(out->ip, sizeof(out->ip), "%s", ip);
 		snprintf(out->name, sizeof(out->name), "%s", obs_data_get_string(d, "name"));
@@ -145,9 +138,9 @@ static bool ask_phone_at(const char *ip, int port, int timeout_ms, bool slides, 
 	return ok;
 }
 
-static bool ask_phone(const struct cam *c, const char *ip, int timeout_ms, struct phone *out)
+static bool ask_phone(const char *ip, int timeout_ms, struct phone *out)
 {
-	return ask_phone_at(ip, beacon_port(c), timeout_ms, c->slides, out);
+	return ask_phone_at(ip, BEACON_PORT, timeout_ms, out);
 }
 
 /* ---- USB, through adb (the phone needs USB debugging on) ----------------------------------------------------- */
@@ -270,7 +263,7 @@ static bool find_phone_usb(struct phone *out)
 	snprintf(args, sizeof(args), "-s %s forward tcp:%d tcp:%d", serial, USB_BEACON_PORT, BEACON_PORT);
 	if (!run_adb(args, buf, sizeof(buf), 4000))
 		return false;
-	if (!ask_phone_at("127.0.0.1", USB_BEACON_PORT, 800, false, out))
+	if (!ask_phone_at("127.0.0.1", USB_BEACON_PORT, 800, out))
 		return false; /* plugged in, but Chalkline Cam isn't open */
 	if (out->direct_port <= 0)
 		return false; /* an older phone app: SRT is UDP and can't go through adb */
@@ -326,7 +319,7 @@ static bool scan_networks(struct cam *c, struct phone *out)
 				ioctlsocket(s, FIONBIO, &nb);
 				struct sockaddr_in a = {0};
 				a.sin_family = AF_INET;
-				a.sin_port = htons((u_short)beacon_port(c));
+				a.sin_port = htons(BEACON_PORT);
 				a.sin_addr.s_addr = htonl(ipn);
 				connect(s, (struct sockaddr *)&a, sizeof(a));
 				socks[h - 1] = s;
@@ -366,7 +359,7 @@ static bool scan_networks(struct cam *c, struct phone *out)
 						inet_ntop(AF_INET, &ia, ip, sizeof(ip));
 						closesocket(socks[i]);
 						socks[i] = INVALID_SOCKET;
-						if (ask_phone(c, ip, 600, out))
+						if (ask_phone(ip, 600, out))
 							found = true;
 					}
 				}
@@ -391,10 +384,10 @@ static bool find_phone(struct cam *c, struct phone *out)
 	LeaveCriticalSection(&c->lock);
 
 	if (manual[0])
-		return ask_phone(c, manual, 800, out);
-	if (usb_ok && !c->slides && find_phone_usb(out)) /* a cable beats the Wi-Fi (Android phones only) */
+		return ask_phone(manual, 800, out);
+	if (usb_ok && find_phone_usb(out)) /* a cable beats the Wi-Fi */
 		return true;
-	if (last[0] && ask_phone(c, last, 500, out))
+	if (last[0] && ask_phone(last, 500, out))
 		return true;
 	return scan_networks(c, out);
 }
@@ -850,7 +843,7 @@ static DWORD WINAPI cam_thread(LPVOID param)
 					break;
 				Sleep(700);
 			}
-			if (!direct && !c->slides && !c->stop && !c->restart) { /* the iPad has no SRT */
+			if (!direct && !c->stop && !c->restart) {
 				if (p.direct_port > 0)
 					LOGW("%s did not answer on the fast connection; using SRT (slower)", p.ip);
 				receive(c, &p);
@@ -885,27 +878,16 @@ static void cam_update(void *data, obs_data_t *settings)
 	InterlockedExchange(&c->restart, 1);
 }
 
-static void *cam_start(obs_data_t *settings, obs_source_t *source, bool slides)
+static void *cam_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct cam *c = bzalloc(sizeof(*c));
 	c->source = source;
-	c->slides = slides;
 	InitializeCriticalSection(&c->lock);
 	obs_source_set_async_unbuffered(source, true);
 	cam_update(c, settings);
 	c->restart = 0;
 	c->thread = CreateThread(NULL, 0, cam_thread, c, 0, NULL);
 	return c;
-}
-
-static void *cam_create(obs_data_t *settings, obs_source_t *source)
-{
-	return cam_start(settings, source, false);
-}
-
-static void *slides_create(obs_data_t *settings, obs_source_t *source)
-{
-	return cam_start(settings, source, true);
 }
 
 static void cam_destroy(void *data)
@@ -960,54 +942,12 @@ static struct obs_source_info chalkline_cam_source = {
 	.icon_type = OBS_ICON_TYPE_CAMERA,
 };
 
-/* The slides from Chalkline on the iPad: only the page area (no tool bars, no messages), sent the same fast way as the
- * camera. No sound: the teacher's microphone comes from the camera or the computer. */
-static const char *slides_name(void *unused)
-{
-	UNUSED_PARAMETER(unused);
-	return "Chalkline Slides (iPad)";
-}
-
-static void slides_defaults(obs_data_t *settings)
-{
-	obs_data_set_default_string(settings, "address", "");
-	obs_data_set_default_bool(settings, "audio", false);
-	obs_data_set_default_bool(settings, "usb", false);
-	obs_data_set_default_int(settings, "latency", 0);
-}
-
-static obs_properties_t *slides_properties(void *unused)
-{
-	UNUSED_PARAMETER(unused);
-	obs_properties_t *props = obs_properties_create();
-	obs_properties_add_text(
-		props, "info",
-		"Open Chalkline on the iPad, on the same Wi-Fi. The pages appear by themselves (the first time each day, tap Allow when the iPad asks to record the screen).",
-		OBS_TEXT_INFO);
-	obs_properties_add_text(props, "address", "iPad address (empty = find it automatically)", OBS_TEXT_DEFAULT);
-	return props;
-}
-
-static struct obs_source_info chalkline_slides_source = {
-	.id = "chalkline_slides_source",
-	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE,
-	.get_name = slides_name,
-	.create = slides_create,
-	.destroy = cam_destroy,
-	.update = cam_update,
-	.get_defaults = slides_defaults,
-	.get_properties = slides_properties,
-	.icon_type = OBS_ICON_TYPE_DESKTOP_CAPTURE,
-};
-
 bool obs_module_load(void)
 {
 	WSADATA wsa;
 	WSAStartup(MAKEWORD(2, 2), &wsa);
 	avformat_network_init();
 	obs_register_source(&chalkline_cam_source);
-	obs_register_source(&chalkline_slides_source);
 	LOGI("loaded");
 	return true;
 }
